@@ -1,0 +1,77 @@
+# Smart Digital Library — production HTTPS reverse proxy (nginx example).
+#
+# Preparation only: replace library.example.com with your real domain
+# and the certificate paths with your real ones (e.g. from certbot:
+#   certbot --nginx -d library.example.com
+# ). Run the API bound to localhost only, e.g.:
+#
+#   uvicorn app.main:app --host 127.0.0.1 --port 8000 \
+#       --proxy-headers --forwarded-allow-ips=127.0.0.1
+#
+# and set in the production environment (see README checklist):
+#   TRUSTED_HOSTS=library.example.com
+#   CORS_ORIGINS=https://library.example.com
+#
+# Install as e.g. /etc/nginx/sites-available/smart-digital-library,
+# symlink into sites-enabled/, then: nginx -t && systemctl reload nginx
+
+# Redirect plain HTTP to HTTPS.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name library.example.com;
+
+    # ACME HTTP-01 challenges (certbot webroot) must stay reachable.
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name library.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/library.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/library.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+
+    # Covers (5 MiB) and printing uploads (20 MiB) plus multipart
+    # overhead. Keep this at or above MAX_PRINT_UPLOAD_BYTES if you
+    # raise that setting; the API enforces the real per-file limits.
+    client_max_body_size 25m;
+
+    # Security headers. HSTS is safe here because this site is
+    # HTTPS-only; only keep it once the domain is permanently on TLS.
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+    # The API itself sets a stricter sandbox CSP on /media covers and
+    # printing downloads. Note: add_header in a location block below
+    # would replace these, so keep headers at server level only.
+    add_header Content-Security-Policy "default-src 'self'; img-src 'self' https://covers.openlibrary.org data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'" always;
+    server_tokens off;
+
+    # Everything (API, /media covers, /health) goes to uvicorn.
+    # Uploaded files are served by the API itself so authorisation
+    # and headers stay in one place; do NOT add a location aliasing
+    # the uploads directory (printing documents are private).
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # Large printing uploads on slow links.
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+    }
+}
